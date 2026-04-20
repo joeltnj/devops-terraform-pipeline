@@ -1,0 +1,8 @@
+# State Terraform — contient des données sensibles
+terraform.tfstate
+terraform.tfstate.backup
+.terraform/
+*.tfvars.backup
+
+# Workspaces
+terraform.tfstate.d/

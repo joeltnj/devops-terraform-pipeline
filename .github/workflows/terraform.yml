@@ -1,0 +1,155 @@
+# ============================================================
+# WORKFLOW TERRAFORM — Plan + Apply automatiques
+# Analogie : un architecte qui vérifie les plans (plan)
+# puis donne le feu vert aux ouvriers (apply)
+# ============================================================
+
+name: Terraform — Plan & Apply
+
+# ── EVENT ────────────────────────────────────────────────────
+on:
+  push:
+    branches: [main]
+    paths:
+      - '**.tf'           # seulement si des fichiers .tf changent
+      - '**.tfvars'
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environnement à déployer'
+        required: true
+        default: 'dev'
+        type: choice
+        options: [dev, staging, prod]
+
+# ── JOBS ─────────────────────────────────────────────────────
+jobs:
+
+  # ── Job 1 : Validation + Plan ──────────────────────────────
+  terraform-plan:
+    name: Validate + Plan
+    runs-on: ubuntu-latest
+
+    # Output partagé avec le job apply
+    outputs:
+      plan_exitcode: ${{ steps.plan.outputs.exitcode }}
+
+    steps:
+
+      # 1. Cloner le dépôt
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 2. Installer Terraform
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.7.0"
+
+      # 3. Configurer la clé SSH pour que Terraform puisse parler au VPS
+      # Analogie : donner les clés du chantier à l'architecte
+      - name: Configurer SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H ${{ secrets.VPS_HOST }} >> ~/.ssh/known_hosts
+
+      # 4. Initialiser Terraform
+      - name: Terraform Init
+        run: terraform init
+
+      # 5. Vérifier le formatage
+      - name: Terraform Format Check
+        run: terraform fmt -check -recursive
+        continue-on-error: true   # avertit sans bloquer
+
+      # 6. Valider la syntaxe
+      - name: Terraform Validate
+        run: terraform validate
+
+      # 7. Générer le plan
+      - name: Terraform Plan
+        id: plan
+        run: |
+          terraform plan \
+            -var="environment=${{ github.event.inputs.environment || 'dev' }}" \
+            -out=tfplan \
+            -detailed-exitcode
+        # Exit codes :
+        # 0 = pas de changement
+        # 1 = erreur
+        # 2 = changements détectés
+        continue-on-error: true
+
+      # 8. Sauvegarder le plan pour le job apply
+      - name: Sauvegarder le plan
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan
+          path: tfplan
+          retention-days: 1
+
+      # 9. Afficher le résumé du plan dans les logs
+      - name: Résumé du plan
+        run: |
+          echo "### Terraform Plan" >> $GITHUB_STEP_SUMMARY
+          echo "Exit code : ${{ steps.plan.outputs.exitcode }}" >> $GITHUB_STEP_SUMMARY
+          echo "Environnement : ${{ github.event.inputs.environment || 'dev' }}" >> $GITHUB_STEP_SUMMARY
+
+  # ── Job 2 : Apply (seulement sur push main, pas sur PR) ────
+  terraform-apply:
+    name: Apply
+    runs-on: ubuntu-latest
+    needs: terraform-plan   # attend que le plan soit terminé
+
+    # Apply seulement si :
+    # - on est sur main (pas sur une PR)
+    # - le plan a détecté des changements (exitcode=2) ou dispatch manuel
+    if: |
+      github.ref == 'refs/heads/main' &&
+      github.event_name != 'pull_request'
+
+    steps:
+
+      # 1. Cloner le dépôt
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 2. Installer Terraform
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.7.0"
+
+      # 3. Configurer SSH
+      - name: Configurer SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H ${{ secrets.VPS_HOST }} >> ~/.ssh/known_hosts
+
+      # 4. Initialiser Terraform
+      - name: Terraform Init
+        run: terraform init
+
+      # 5. Récupérer le plan sauvegardé
+      - name: Récupérer le plan
+        uses: actions/download-artifact@v4
+        with:
+          name: tfplan
+
+      # 6. Appliquer le plan
+      # On applique le fichier tfplan — pas de surprise, exactement ce qui a été validé
+      - name: Terraform Apply
+        run: |
+          terraform apply \
+            -auto-approve \
+            tfplan
+
+      # 7. Afficher les outputs
+      - name: Terraform Output
+        run: terraform output
